@@ -4,12 +4,15 @@
 #
 # Usage:
 #   curl -fsSL https://retroboxproject.github.io/install.sh | bash
-#   curl -fsSL https://retroboxproject.github.io/install.sh | bash -s -- --source
+#   curl -fsSL https://retroboxproject.github.io/install.sh | bash -s -- [OPTIONS]
 #
-# Debian, Ubuntu and Fedora families install the latest release packages of
-# every Retrobox component; apt/dnf pull in all the dependencies. Any other
-# system (Arch, immutable distros, Bazzite...) builds from source by running
-# the install.sh of retrobox-core.
+# Debian, Ubuntu and Fedora families install the release packages of every
+# Retrobox component; apt/dnf pull in all the dependencies. Any other system
+# (Arch, immutable distros, Bazzite...) builds from source by running the
+# install.sh of retrobox-core.
+#
+# --labwc or --openbox also turn the machine into a Retrobox console with
+# retrobox-system-settings (https://github.com/RetroboxProject/retrobox-system-settings).
 #
 # Environment variables:
 #   GITHUB_TOKEN   Optional token to avoid GitHub API rate limits.
@@ -17,22 +20,16 @@
 
 set -euo pipefail
 
+readonly ORG="RetroboxProject"
 readonly GITHUB_API="https://api.github.com"
-readonly CORE_REPO="RetroboxProject/retrobox-core"
+readonly SETTINGS="retrobox-system-settings"
 
-# Components, in install order, and the GitHub repository publishing the
-# release packages of each one.
+# Components, in install order; each one is published by ${ORG}/<component>.
 readonly -a COMPONENTS=(
   retrobox-core
   retrobox-mangohud
   retrobox-emulationstation
   retrobox-overlay
-)
-declare -rA REPO_OF=(
-  [retrobox-core]="RetroboxProject/retrobox-core"
-  [retrobox-mangohud]="RetroboxProject/retrobox-mangohud"
-  [retrobox-overlay]="RetroboxProject/retrobox-overlay"
-  [retrobox-emulationstation]="RetroboxProject/retrobox-emulationstation"
 )
 
 # Release assets that must never be installed.
@@ -40,12 +37,18 @@ readonly EXCLUDE_RE='dbgsym|debuginfo|debugsource|\.src\.rpm$'
 # Any distro marker in an asset name. Assets carrying one are only used when
 # it matches the running system; assets without any are considered generic.
 readonly ANY_TAG_RE='(debian|ubuntu|fedora)[-_.]?[0-9]|[._-]fc[0-9]+|[._-]el[0-9]+|trixie|bookworm|bullseye|forky|focal|jammy|noble|resolute|oracular|plucky|questing'
-# A regular expression that never matches.
-readonly NEVER_RE='a^'
 # Names of the release assets holding SHA-256 checksums (lower case).
 readonly CHECKSUM_RE='^sha256sums?(\.txt)?$'
+# Ubuntu releases the installer knows: "version codename".
+readonly -a UBUNTU_RELEASES=(
+  "20.04 focal" "22.04 jammy" "24.04 noble" "24.10 oracular"
+  "25.04 plucky" "25.10 questing" "26.04 resolute"
+)
 
+PRERELEASE=0
 FORCE_SOURCE=0
+SESSION=""
+TTY=""
 FAMILY=""
 ARCH=""
 UBUNTU_TARGET=""
@@ -55,23 +58,15 @@ DOWNLOAD_URLS=()
 # Checksum file URL of each entry in DOWNLOAD_URLS (empty when none exists).
 CHECKSUM_URLS=()
 
-log() {
-  printf '==> %s\n' "$*"
-}
-
-warn() {
-  printf 'warning: %s\n' "$*" >&2
-}
-
+log() { printf '==> %s\n' "$*"; }
+warn() { printf 'warning: %s\n' "$*" >&2; }
 die() {
   printf 'error: %s\n' "$*" >&2
   exit 1
 }
 
 cleanup() {
-  if [[ -n "${TMP_DIR}" ]]; then
-    rm -rf -- "${TMP_DIR}"
-  fi
+  [[ -z "${TMP_DIR}" ]] || rm -rf -- "${TMP_DIR}"
 }
 
 usage() {
@@ -79,8 +74,16 @@ usage() {
 Retrobox installer
 
 Options:
-  --source    Build from source instead of installing packages.
-  -h, --help  Show this help.
+  --prerelease  Install the newest release of each component, pre-releases
+                included (default: the latest stable release).
+  --source      Build from source instead of installing packages.
+  --labwc       Also set up the console session on a TTY (labwc, Wayland),
+                for minimal systems with no display manager.
+  --openbox     Also install the console session for a display manager
+                (Openbox, X11; Debian and Ubuntu only).
+  --tty N       Gaming TTY of the labwc session, 1-12 (default: 8, or the
+                machine's [advanced] labwc_tty on Debian and Ubuntu).
+  -h, --help    Show this help.
 EOF
 }
 
@@ -94,16 +97,7 @@ setup_privileges() {
   SUDO=(sudo)
 }
 
-has_word() {
-  [[ " $1 " == *" $2 "* ]]
-}
-
-is_rhel_clone() {
-  case "$1" in
-    rhel | centos | almalinux | rocky | ol | amzn) return 0 ;;
-    *) return 1 ;;
-  esac
-}
+has_word() { [[ " $1 " == *" $2 "* ]]; }
 
 load_os_release() {
   local file
@@ -122,25 +116,25 @@ detect_family() {
   local id="${ID:-}" like="${ID_LIKE:-}"
   # Image-based systems (Silverblue, Bazzite...) cannot take plain packages.
   if [[ -e /run/ostree-booted ]]; then
-    printf 'other\n'
-  elif [[ "${id}" == "ubuntu" ]] || has_word "${like}" ubuntu; then
-    printf 'ubuntu\n'
-  elif [[ "${id}" == "debian" ]] || has_word "${like}" debian; then
-    printf 'debian\n'
-  elif [[ "${id}" == "fedora" ]] ||
-    { has_word "${like}" fedora && ! is_rhel_clone "${id}"; }; then
-    printf 'fedora\n'
+    echo other
+  elif [[ "${id}" == ubuntu ]] || has_word "${like}" ubuntu; then
+    echo ubuntu
+  elif [[ "${id}" == debian ]] || has_word "${like}" debian; then
+    echo debian
+  elif [[ "${id}" == fedora ]] || { has_word "${like}" fedora &&
+    [[ ! "${id}" =~ ^(rhel|centos|almalinux|rocky|ol|amzn)$ ]]; }; then
+    echo fedora
   else
-    printf 'other\n'
+    echo other
   fi
 }
 
 # Print the CPU family supported by the packages, or nothing.
 detect_arch() {
   case "$(uname -m)" in
-    x86_64 | amd64) printf 'x86_64\n' ;;
-    aarch64 | arm64) printf 'aarch64\n' ;;
-    *) printf '\n' ;;
+    x86_64 | amd64) echo x86_64 ;;
+    aarch64 | arm64) echo aarch64 ;;
+    *) echo ;;
   esac
 }
 
@@ -153,147 +147,123 @@ cpu_supports_x86_64_v3() {
   done
 }
 
-# Print the Ubuntu release a system is based on (e.g. 24.04).
-resolve_ubuntu_base() {
-  if [[ "${ID:-}" == "ubuntu" ]]; then
-    printf '%s\n' "${VERSION_ID:-}"
-    return
-  fi
-  case "${UBUNTU_CODENAME:-}" in
-    focal) printf '20.04\n' ;;
-    jammy) printf '22.04\n' ;;
-    noble) printf '24.04\n' ;;
-    oracular) printf '24.10\n' ;;
-    plucky) printf '25.04\n' ;;
-    questing) printf '25.10\n' ;;
-    resolute) printf '26.04\n' ;;
-    *) printf '\n' ;;
-  esac
-}
-
-# Print the newest LTS release that is not newer than the given version.
-ubuntu_lts_for() {
-  local year=$((10#${1%%.*})) month=$((10#${1#*.}))
-  if ((year % 2 == 0)); then
-    if ((month >= 4)); then
-      printf '%02d.04\n' "${year}"
-    else
-      printf '%02d.04\n' $((year - 2))
+# Print the field (1: version, 2: codename) of the Ubuntu release whose
+# version or codename is $1.
+ubuntu_release() {
+  local entry
+  for entry in "${UBUNTU_RELEASES[@]}"; do
+    if has_word "${entry}" "$1"; then
+      cut -d' ' -f"$2" <<<"${entry}"
+      return
     fi
-  else
-    printf '%02d.04\n' $((year - 1))
-  fi
+  done
 }
 
-ubuntu_codename_for() {
-  case "$1" in
-    20.04) printf 'focal\n' ;;
-    22.04) printf 'jammy\n' ;;
-    24.04) printf 'noble\n' ;;
-    26.04) printf 'resolute\n' ;;
-    *) printf '\n' ;;
-  esac
+# Set UBUNTU_TARGET: the newest LTS not newer than the base release.
+resolve_ubuntu_target() {
+  local base year month
+  if [[ "${ID:-}" == ubuntu ]]; then
+    base="${VERSION_ID:-}"
+  else
+    base="$(ubuntu_release "${UBUNTU_CODENAME:-none}" 1)"
+  fi
+  [[ "${base}" =~ ^[0-9]+\.[0-9]+$ ]] ||
+    die "cannot tell which Ubuntu release this is; try --source"
+  year=$((10#${base%%.*}))
+  month=$((10#${base#*.}))
+  # LTS releases come out in April of even years.
+  if ((year % 2 == 1)); then
+    year=$((year - 1))
+  elif ((month < 4)); then
+    year=$((year - 2))
+  fi
+  UBUNTU_TARGET="$(printf '%02d.04' "${year}")"
+  if [[ "${UBUNTU_TARGET}" != "${base}" ]]; then
+    log "Ubuntu ${base} is not an LTS release; using Ubuntu ${UBUNTU_TARGET} packages"
+  fi
 }
 
 # Print a regular expression matching the asset names built for this system.
 distro_tag_regex() {
   local -a parts=()
-  local version codename
+  local version="" codename=""
   case "${FAMILY}" in
     ubuntu)
-      parts+=("ubuntu[-_.]?${UBUNTU_TARGET//./\\.}")
-      parts+=("ubuntu[-_.]?${UBUNTU_TARGET//./}")
-      codename="$(ubuntu_codename_for "${UBUNTU_TARGET}")"
-      [[ -z "${codename}" ]] || parts+=("${codename}")
+      parts+=("ubuntu[-_.]?${UBUNTU_TARGET//./\\.}" "ubuntu[-_.]?${UBUNTU_TARGET//./}")
+      codename="$(ubuntu_release "${UBUNTU_TARGET}" 2)"
       ;;
     debian)
-      version=""
-      [[ "${ID:-}" != "debian" ]] || version="${VERSION_ID:-}"
+      [[ "${ID:-}" != debian ]] || version="${VERSION_ID:-}"
       codename="${DEBIAN_CODENAME:-${VERSION_CODENAME:-}}"
       [[ -z "${version}" ]] || parts+=("debian[-_.]?${version}")
-      [[ -z "${codename}" ]] || parts+=("${codename}")
       ;;
     fedora)
       version="${VERSION_ID:-}"
-      if [[ "${version}" =~ ^[0-9]+$ ]]; then
-        parts+=("fc${version}" "fedora[-_.]?${version}")
-      fi
+      [[ ! "${version}" =~ ^[0-9]+$ ]] || parts+=("fc${version}" "fedora[-_.]?${version}")
       ;;
   esac
-  if ((${#parts[@]} == 0)); then
-    printf '%s' "${NEVER_RE}"
-    return
-  fi
+  [[ -z "${codename}" ]] || parts+=("${codename}")
+  # With no marker for this system, a regex that never matches.
+  ((${#parts[@]} > 0)) || parts=('a^')
   local IFS='|'
   printf '(%s)' "${parts[*]}"
 }
 
-# Print the asset-name regexes for a package type and CPU, best match first.
+# Print the asset-name regexes for a package type, best match first.
 arch_regexes() {
-  local ext="$1" arch="$2"
-  case "${ext}:${arch}" in
+  local v3=0
+  cpu_supports_x86_64_v3 && v3=1
+  case "$1:${ARCH}" in
     deb:x86_64)
-      if cpu_supports_x86_64_v3; then
-        printf '%s\n' '[_.-](amd64[_-]?v3|x86[_-]64[_-]v3)\.deb$'
-      fi
-      printf '%s\n' '[_.-]amd64\.deb$'
+      ((v3)) && echo '[_.-](amd64[_-]?v3|x86[_-]64[_-]v3)\.deb$'
+      echo '[_.-]amd64\.deb$'
       ;;
-    deb:aarch64)
-      printf '%s\n' '[_.-]arm64\.deb$'
-      ;;
+    deb:aarch64) echo '[_.-]arm64\.deb$' ;;
     rpm:x86_64)
-      if cpu_supports_x86_64_v3; then
-        printf '%s\n' '\.x86[_-]64[_-]?v3\.rpm$'
-      fi
-      printf '%s\n' '\.x86_64\.rpm$'
+      ((v3)) && echo '\.x86[_-]64[_-]?v3\.rpm$'
+      echo '\.x86_64\.rpm$'
       ;;
-    rpm:aarch64)
-      printf '%s\n' '\.aarch64\.rpm$'
-      ;;
+    rpm:aarch64) echo '\.aarch64\.rpm$' ;;
   esac
   # Architecture-independent packages, used when no CPU-specific one exists.
-  case "${ext}" in
-    deb) printf '%s\n' '[_.-]all\.deb$' ;;
-    rpm) printf '%s\n' '\.noarch\.rpm$' ;;
+  case "$1" in
+    deb) echo '[_.-]all\.deb$' ;;
+    rpm) echo '\.noarch\.rpm$' ;;
   esac
 }
 
 api_get() {
   local -a headers=(-H "Accept: application/vnd.github+json")
-  if [[ -n "${GITHUB_TOKEN:-}" ]]; then
-    headers+=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
-  fi
+  [[ -z "${GITHUB_TOKEN:-}" ]] || headers+=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
   curl -fsSL --proto '=https' --tlsv1.2 "${headers[@]}" "$1"
 }
 
-# Print the JSON of the latest release; fall back to pre-releases.
-fetch_latest_release() {
-  local repo="$1"
-  api_get "${GITHUB_API}/repos/${repo}/releases/latest" ||
-    api_get "${GITHUB_API}/repos/${repo}/releases?per_page=1"
+# Print the JSON of the release to install: the latest stable one, or with
+# --prerelease the newest of any kind (the list is sorted newest first). A
+# repository with no stable release yet falls back to its newest one.
+fetch_release() {
+  local url="${GITHUB_API}/repos/${ORG}/$1/releases"
+  if ((PRERELEASE == 0)); then
+    api_get "${url}/latest" 2>/dev/null && return
+  fi
+  api_get "${url}?per_page=1"
 }
 
 # Read asset URLs on stdin and print those to install.
-# Args: package type (deb|rpm), CPU family, distro tag regex.
+# Args: package type (deb|rpm), distro tag regex, package name regex.
 select_assets() {
-  local ext="$1" arch="$2" tag_re="$3"
+  local ext="$1" tag_re="$2" name_re="$3"
   local url name arch_re
-  local -a all=() matched=() tagged=() generic=()
+  local -a all=() tagged=() generic=()
   mapfile -t all
   while IFS= read -r arch_re; do
-    matched=()
+    tagged=()
+    generic=()
     for url in "${all[@]}"; do
       name="${url##*/}"
       name="${name,,}"
-      if [[ "${name}" =~ ${arch_re} && ! "${name}" =~ ${EXCLUDE_RE} ]]; then
-        matched+=("${url}")
-      fi
-    done
-    tagged=()
-    generic=()
-    for url in "${matched[@]}"; do
-      name="${url##*/}"
-      name="${name,,}"
+      [[ "${name}" =~ ${arch_re} && "${name}" =~ ${name_re} &&
+        ! "${name}" =~ ${EXCLUDE_RE} ]] || continue
       if [[ "${name}" =~ ${tag_re} ]]; then
         tagged+=("${url}")
       elif [[ ! "${name}" =~ ${ANY_TAG_RE} ]]; then
@@ -302,52 +272,44 @@ select_assets() {
     done
     if ((${#tagged[@]} > 0)); then
       printf '%s\n' "${tagged[@]}"
-      return 0
-    fi
-    if ((${#generic[@]} > 0)); then
+      return
+    elif ((${#generic[@]} > 0)); then
       printf '%s\n' "${generic[@]}"
-      return 0
+      return
     fi
-  done < <(arch_regexes "${ext}" "${arch}")
-  return 1
+  done < <(arch_regexes "${ext}")
 }
 
-# Find the packages to install in the latest release of every component.
-collect_packages() {
-  local ext="$1" tag_re component repo json tag url name sums_url
+# Queue the packages of a component's release for download.
+# Args: package type, distro tag regex, component, package name regex.
+collect_component() {
+  local ext="$1" tag_re="$2" component="$3" name_re="${4:-.}"
+  local json tag kind="" url name sums_url=""
   local -a urls=() chosen=()
-  tag_re="$(distro_tag_regex)"
-  for component in "${COMPONENTS[@]}"; do
-    repo="${REPO_OF[${component}]}"
-    json="$(fetch_latest_release "${repo}")" ||
-      die "cannot fetch the latest release of ${repo} (rate limited? set GITHUB_TOKEN)"
-    tag="$(sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' <<<"${json}")"
-    tag="${tag%%$'\n'*}"
-    mapfile -t urls < <(
-      sed -n 's/.*"browser_download_url": *"\([^"]*\)".*/\1/p' <<<"${json}"
-    )
-    sums_url=""
-    for url in "${urls[@]}"; do
-      name="${url##*/}"
-      if [[ "${name,,}" =~ ${CHECKSUM_RE} ]]; then
-        sums_url="${url}"
-        break
-      fi
-    done
-    mapfile -t chosen < <(
-      printf '%s\n' "${urls[@]}" | select_assets "${ext}" "${ARCH}" "${tag_re}"
-    )
-    if ((${#chosen[@]} == 0)); then
-      warn "assets found in ${repo} ${tag:-unknown}:"
-      printf '  %s\n' "${urls[@]##*/}" >&2
-      warn "looking for: .${ext}, CPU ${ARCH}, distro match ${tag_re}"
-      die "no matching .${ext} package in the latest ${component} release"
+  json="$(fetch_release "${component}")" ||
+    die "cannot fetch the releases of ${ORG}/${component} (rate limited? set GITHUB_TOKEN)"
+  tag="$(sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' <<<"${json}" | head -n1)"
+  [[ -n "${tag}" ]] || die "${ORG}/${component} has no releases"
+  grep -q '"prerelease": *true' <<<"${json}" && kind=" (pre-release)"
+  mapfile -t urls < <(sed -n 's/.*"browser_download_url": *"\([^"]*\)".*/\1/p' <<<"${json}")
+  for url in "${urls[@]}"; do
+    name="${url##*/}"
+    if [[ "${name,,}" =~ ${CHECKSUM_RE} ]]; then
+      sums_url="${url}"
+      break
     fi
-    log "Found ${component} ${tag:-unknown}"
-    for url in "${chosen[@]}"; do
-      DOWNLOAD_URLS+=("${url}")
-      CHECKSUM_URLS+=("${sums_url}")
-    done
+  done
+  mapfile -t chosen < <(printf '%s\n' "${urls[@]}" | select_assets "${ext}" "${tag_re}" "${name_re}")
+  if ((${#chosen[@]} == 0)); then
+    warn "assets found in ${ORG}/${component} ${tag}:"
+    printf '  %s\n' "${urls[@]##*/}" >&2
+    warn "looking for: .${ext}, CPU ${ARCH}, distro match ${tag_re}, name ${name_re}"
+    die "no matching .${ext} package in the ${component} release"
+  fi
+  log "Found ${component} ${tag}${kind}"
+  for url in "${chosen[@]}"; do
+    DOWNLOAD_URLS+=("${url}")
+    CHECKSUM_URLS+=("${sums_url}")
   done
 }
 
@@ -359,8 +321,7 @@ verify_checksum() {
     { gsub(/\r/, ""); n = $2; sub(/^\*/, "", n); sub(/^.*\//, "", n) }
     n == f { print tolower($1); exit }
   ' "${sums}")"
-  [[ -n "${expected}" ]] ||
-    die "${name} is not listed in the release checksum file"
+  [[ -n "${expected}" ]] || die "${name} is not listed in the release checksum file"
   actual="$(sha256sum "${file}")"
   actual="${actual%% *}"
   [[ "${actual}" == "${expected}" ]] ||
@@ -371,7 +332,6 @@ verify_checksum() {
 download_packages() {
   local i url name sums_url
   local -A sums_files=()
-  TMP_DIR="$(mktemp -d)"
   # Let the unprivileged apt sandbox user read the files.
   chmod 755 "${TMP_DIR}"
   for i in "${!DOWNLOAD_URLS[@]}"; do
@@ -386,12 +346,20 @@ download_packages() {
     fi
     if [[ -z "${sums_files[${sums_url}]:-}" ]]; then
       sums_files[${sums_url}]="${TMP_DIR}/sums.${i}"
-      curl -fsSL --proto '=https' --tlsv1.2 \
-        -o "${sums_files[${sums_url}]}" "${sums_url}"
+      curl -fsSL --proto '=https' --tlsv1.2 -o "${sums_files[${sums_url}]}" "${sums_url}"
     fi
     verify_checksum "${TMP_DIR}/${name}" "${sums_files[${sums_url}]}"
   done
   chmod 644 "${TMP_DIR}"/*
+}
+
+# Move the packaged labwc session to the TTY given (its debconf answer),
+# also when the package was already installed.
+set_labwc_tty() {
+  log "Setting the labwc session on tty${TTY}"
+  echo "retrobox-session-labwc retrobox-session-labwc/tty select ${TTY}" |
+    "${SUDO[@]}" debconf-set-selections
+  "${SUDO[@]}" dpkg-reconfigure -f noninteractive retrobox-session-labwc
 }
 
 install_packages() {
@@ -402,8 +370,7 @@ install_packages() {
       log "Updating package lists"
       "${SUDO[@]}" apt-get update
       log "Installing packages and their dependencies"
-      "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive \
-        apt-get install -y "${files[@]}"
+      "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y "${files[@]}"
       ;;
     rpm)
       log "Installing packages and their dependencies"
@@ -412,92 +379,135 @@ install_packages() {
   esac
 }
 
-# Packages Retrobox installed before and no longer uses: left in place (they
-# may be used on their own), but named so they can be removed.
-readonly -a RETIRED_PACKAGES=(python3-gamepadly)
+# The Openbox session leaves the polkit rule to the machine: write it for the
+# user running the installer, unless one is already there.
+write_openbox_polkit_rule() {
+  local rule=/etc/polkit-1/rules.d/50-retrobox-console.rules
+  local user="${SUDO_USER:-}"
+  ((EUID == 0)) || user="$(id -un)"
+  if [[ -z "${user}" || "${user}" == root ]]; then
+    log "Write the polkit rule for the user who plays: retrobox-polkit-rule USER | sudo tee ${rule}"
+  elif "${SUDO[@]}" test -e "${rule}"; then
+    log "Keeping the existing ${rule}"
+  else
+    log "Writing ${rule} for ${user}"
+    "${SUDO[@]}" mkdir -p "${rule%/*}"
+    retrobox-polkit-rule "${user}" | "${SUDO[@]}" tee "${rule}" >/dev/null
+  fi
+  log "Choose the retrobox-openbox session in your display manager (lightdm: autologin-session=retrobox-openbox)"
+}
 
-note_retired_packages() {
-  local ext="$1" package
-  for package in "${RETIRED_PACKAGES[@]}"; do
-    case "${ext}" in
-      deb) dpkg-query -W -f='${Status}' "${package}" 2>/dev/null | grep -q 'ok installed' ;;
-      rpm) rpm -q "${package}" >/dev/null 2>&1 ;;
-    esac || continue
-    log "${package} is no longer used by Retrobox (retrobox-overlay's input daemon replaced it); remove it if nothing else needs it"
-  done
+# Set up the labwc session from a checkout of retrobox-system-settings, for
+# systems without its packages. Its install.sh runs as the user who plays.
+install_settings_from_source() {
+  log "Cloning ${ORG}/${SETTINGS}"
+  git clone --depth 1 "https://github.com/${ORG}/${SETTINGS}.git" "${TMP_DIR}/${SETTINGS}"
+  log "Running install.sh from ${SETTINGS}"
+  "${TMP_DIR}/${SETTINGS}/install.sh" --tty "${TTY:-8}"
 }
 
 install_from_packages() {
-  local ext="$1" manager="$2"
+  local ext="$1" manager="$2" tag_re component
   command -v "${manager}" >/dev/null 2>&1 || die "${manager} not found"
   command -v sha256sum >/dev/null 2>&1 || die "sha256sum not found"
   setup_privileges
-  collect_packages "${ext}"
+  tag_re="$(distro_tag_regex)"
+  for component in "${COMPONENTS[@]}"; do
+    collect_component "${ext}" "${tag_re}" "${component}"
+  done
+  # retrobox-system-settings ships .deb packages only.
+  if [[ -n "${SESSION}" && "${ext}" == deb ]]; then
+    collect_component deb "${tag_re}" "${SETTINGS}" \
+      "^(${SETTINGS}|retrobox-session-${SESSION})_"
+  fi
   download_packages
   install_packages "${ext}"
-  note_retired_packages "${ext}"
-  log "Retrobox installed. Start it with: retrobox"
+  case "${SESSION}:${ext}" in
+    openbox:deb) write_openbox_polkit_rule ;;
+    labwc:deb) [[ -z "${TTY}" ]] || set_labwc_tty ;;
+    labwc:rpm) install_settings_from_source ;;
+  esac
 }
 
 install_from_source() {
   command -v git >/dev/null 2>&1 || die "git is required for a source install"
   setup_privileges
-  TMP_DIR="$(mktemp -d)"
+  ((PRERELEASE == 0)) || warn "--prerelease does not apply to source installs; building ${RETROBOX_REF:-the default branch}"
   local -a clone=(git clone --depth 1)
-  if [[ -n "${RETROBOX_REF:-}" ]]; then
-    clone+=(--branch "${RETROBOX_REF}")
-  fi
-  log "Cloning ${CORE_REPO}"
-  "${clone[@]}" "https://github.com/${CORE_REPO}.git" "${TMP_DIR}/retrobox-core"
-  [[ -f "${TMP_DIR}/retrobox-core/install.sh" ]] ||
-    die "install.sh not found in ${CORE_REPO}"
+  [[ -z "${RETROBOX_REF:-}" ]] || clone+=(--branch "${RETROBOX_REF}")
+  log "Cloning ${ORG}/retrobox-core"
+  "${clone[@]}" "https://github.com/${ORG}/retrobox-core.git" "${TMP_DIR}/retrobox-core"
+  [[ -f "${TMP_DIR}/retrobox-core/install.sh" ]] || die "install.sh not found in retrobox-core"
   log "Running install.sh from retrobox-core"
   (cd "${TMP_DIR}/retrobox-core" && "${SUDO[@]}" bash ./install.sh)
+  [[ "${SESSION}" != labwc ]] || install_settings_from_source
 }
 
-main() {
-  trap cleanup EXIT
-
+parse_args() {
   while (($# > 0)); do
     case "$1" in
+      --prerelease) PRERELEASE=1 ;;
       --source) FORCE_SOURCE=1 ;;
+      --labwc | --openbox)
+        [[ -z "${SESSION}" || "${SESSION}" == "${1#--}" ]] ||
+          die "--labwc and --openbox cannot be used together"
+        SESSION="${1#--}"
+        ;;
+      --tty)
+        (($# > 1)) || die "--tty needs a value"
+        TTY="$2"
+        shift
+        ;;
       -h | --help)
         usage
         exit 0
         ;;
-      *) die "unknown option: $1" ;;
+      *) die "unknown option: $1 (see --help)" ;;
     esac
     shift
   done
-
-  if ((FORCE_SOURCE)); then
-    install_from_source
-    return
+  if [[ -n "${TTY}" ]]; then
+    [[ "${SESSION}" == labwc ]] || die "--tty is for the labwc session (--labwc)"
+    [[ "${TTY}" =~ ^([1-9]|1[0-2])$ ]] || die "--tty must be 1-12, not ${TTY}"
   fi
+}
+
+main() {
+  trap cleanup EXIT
+  parse_args "$@"
 
   load_os_release
   FAMILY="$(detect_family)"
   ARCH="$(detect_arch)"
-  if [[ "${FAMILY}" == "other" || -z "${ARCH}" ]]; then
-    log "No packages for this system (${ID:-unknown}, $(uname -m)); building from source"
-    install_from_source
-    return
+  if ((FORCE_SOURCE)) || [[ "${FAMILY}" == other || -z "${ARCH}" ]]; then
+    FAMILY=source
   fi
 
+  # Check every requirement of the session before installing anything.
+  case "${SESSION}:${FAMILY}" in
+    :* | openbox:debian | openbox:ubuntu | labwc:debian | labwc:ubuntu) ;;
+    openbox:*) die "the Openbox session is only packaged for Debian and Ubuntu" ;;
+    labwc:*)
+      ((EUID != 0)) || die "run the installer as the user who plays (it uses sudo), not as root"
+      command -v git >/dev/null 2>&1 || die "git is required to set up the labwc session"
+      ;;
+  esac
+
+  TMP_DIR="$(mktemp -d)"
   case "${FAMILY}" in
     ubuntu)
-      local base
-      base="$(resolve_ubuntu_base)"
-      [[ -n "${base}" ]] || die "cannot tell which Ubuntu release this is; try --source"
-      UBUNTU_TARGET="$(ubuntu_lts_for "${base}")"
-      if [[ "${UBUNTU_TARGET}" != "${base}" ]]; then
-        log "Ubuntu ${base} is not an LTS release; using Ubuntu ${UBUNTU_TARGET} packages"
-      fi
+      resolve_ubuntu_target
       install_from_packages deb apt-get
       ;;
     debian) install_from_packages deb apt-get ;;
     fedora) install_from_packages rpm dnf ;;
+    source)
+      ((FORCE_SOURCE)) ||
+        log "No packages for this system (${ID:-unknown}, $(uname -m)); building from source"
+      install_from_source
+      ;;
   esac
+  log "Retrobox installed. Start it with: retrobox"
 }
 
 main "$@"
