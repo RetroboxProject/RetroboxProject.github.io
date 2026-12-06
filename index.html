@@ -162,13 +162,12 @@
         <li>Ubuntu releases that are not LTS use the packages of the previous LTS.</li>
         <li>Any other system (Arch, immutable distros, Bazzite...): builds from source. Add <code>--source</code> to force this on any system.</li>
       </ul>
-      <p class="intro">Options go after <code>bash -s --</code>, for example <code>curl -fsSL https://retroboxproject.github.io/install.sh | bash -s -- --labwc --tty 8</code>:</p>
+      <p class="intro">Options go after <code>bash -s --</code>, for example <code>curl -fsSL https://retroboxproject.github.io/install.sh | bash -s -- --labwc</code>:</p>
       <ul class="links">
         <li><code>--prerelease</code>: install the newest pre-releases instead of the latest stable releases.</li>
-        <li><code>--labwc</code> (with an optional <code>--tty N</code>): turn a minimal system into a Retrobox console that boots straight into Retrobox on a TTY, no display manager needed.</li>
-        <li><code>--openbox</code>: add a Retrobox session for your display manager (Debian and Ubuntu).</li>
+        <li><code>--labwc</code> or <code>--openbox</code> (Debian and Ubuntu): turn the machine into a Retrobox console with a Retrobox session for LightDM. It installs <a href="https://github.com/RetroboxProject/retrobox-greeter">retrobox-greeter</a> too: a Switch-style login with no autologin, which is also the lock screen on suspend and Win+L.</li>
       </ul>
-      <p class="note">Both sessions come from <a href="https://github.com/RetroboxProject/retrobox-system-settings">retrobox-system-settings</a>.</p>
+      <p class="note">The sessions come from <a href="https://github.com/RetroboxProject/retrobox-system-settings">retrobox-system-settings</a>.</p>
       <p class="note">Read the <a href="install.sh">installer script</a> before running it if you prefer. The uninstall steps are in the README.</p>
     </section>
 

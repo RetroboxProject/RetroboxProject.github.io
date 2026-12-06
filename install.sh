@@ -12,7 +12,8 @@
 # install.sh of retrobox-core.
 #
 # --labwc or --openbox also turn the machine into a Retrobox console with
-# retrobox-system-settings (https://github.com/RetroboxProject/retrobox-system-settings).
+# retrobox-system-settings (https://github.com/RetroboxProject/retrobox-system-settings)
+# and retrobox-greeter (its login and lock screen, with LightDM): Debian and Ubuntu only.
 #
 # Environment variables:
 #   GITHUB_TOKEN   Optional token to avoid GitHub API rate limits.
@@ -48,7 +49,6 @@ readonly -a UBUNTU_RELEASES=(
 PRERELEASE=0
 FORCE_SOURCE=0
 SESSION=""
-TTY=""
 FAMILY=""
 ARCH=""
 UBUNTU_TARGET=""
@@ -77,12 +77,10 @@ Options:
   --prerelease  Install the newest release of each component, pre-releases
                 included (default: the latest stable release).
   --source      Build from source instead of installing packages.
-  --labwc       Also set up the console session on a TTY (labwc, Wayland),
-                for minimal systems with no display manager.
-  --openbox     Also install the console session for a display manager
-                (Openbox, X11; Debian and Ubuntu only).
-  --tty N       Gaming TTY of the labwc session, 1-12 (default: 8, or the
-                machine's [advanced] labwc_tty on Debian and Ubuntu).
+  --labwc       Also install the console session for LightDM (labwc,
+                Wayland), with retrobox-greeter as the login and the lock
+                screen, no autologin (Debian and Ubuntu only).
+  --openbox     The same with the Openbox session (X11).
   -h, --help    Show this help.
 EOF
 }
@@ -353,15 +351,6 @@ download_packages() {
   chmod 644 "${TMP_DIR}"/*
 }
 
-# Move the packaged labwc session to the TTY given (its debconf answer),
-# also when the package was already installed.
-set_labwc_tty() {
-  log "Setting the labwc session on tty${TTY}"
-  echo "retrobox-session-labwc retrobox-session-labwc/tty select ${TTY}" |
-    "${SUDO[@]}" debconf-set-selections
-  "${SUDO[@]}" dpkg-reconfigure -f noninteractive retrobox-session-labwc
-}
-
 install_packages() {
   local ext="$1"
   local -a files=("${TMP_DIR}"/*."${ext}")
@@ -394,16 +383,7 @@ write_openbox_polkit_rule() {
     "${SUDO[@]}" mkdir -p "${rule%/*}"
     retrobox-polkit-rule "${user}" | "${SUDO[@]}" tee "${rule}" >/dev/null
   fi
-  log "Choose the retrobox-openbox session in your display manager (lightdm: autologin-session=retrobox-openbox)"
-}
-
-# Set up the labwc session from a checkout of retrobox-system-settings, for
-# systems without its packages. Its install.sh runs as the user who plays.
-install_settings_from_source() {
-  log "Cloning ${ORG}/${SETTINGS}"
-  git clone --depth 1 "https://github.com/${ORG}/${SETTINGS}.git" "${TMP_DIR}/${SETTINGS}"
-  log "Running install.sh from ${SETTINGS}"
-  "${TMP_DIR}/${SETTINGS}/install.sh" --tty "${TTY:-8}"
+  log "LightDM now shows retrobox-greeter (the same button three times to log in; no autologin) and starts retrobox-openbox; it is also the lock screen (suspend, Win+L). Reboot to apply it."
 }
 
 install_from_packages() {
@@ -419,13 +399,14 @@ install_from_packages() {
   if [[ -n "${SESSION}" && "${ext}" == deb ]]; then
     collect_component deb "${tag_re}" "${SETTINGS}" \
       "^(${SETTINGS}|retrobox-session-${SESSION})_"
+    # the sessions depend on it (it is not in the distribution): the login and lock
+    # screen of LightDM, and so LightDM itself, which apt pulls in
+    collect_component deb "${tag_re}" retrobox-greeter "^retrobox-greeter_"
   fi
   download_packages
   install_packages "${ext}"
   case "${SESSION}:${ext}" in
     openbox:deb) write_openbox_polkit_rule ;;
-    labwc:deb) [[ -z "${TTY}" ]] || set_labwc_tty ;;
-    labwc:rpm) install_settings_from_source ;;
   esac
 }
 
@@ -440,7 +421,6 @@ install_from_source() {
   [[ -f "${TMP_DIR}/retrobox-core/install.sh" ]] || die "install.sh not found in retrobox-core"
   log "Running install.sh from retrobox-core"
   (cd "${TMP_DIR}/retrobox-core" && "${SUDO[@]}" bash ./install.sh)
-  [[ "${SESSION}" != labwc ]] || install_settings_from_source
 }
 
 parse_args() {
@@ -453,11 +433,6 @@ parse_args() {
           die "--labwc and --openbox cannot be used together"
         SESSION="${1#--}"
         ;;
-      --tty)
-        (($# > 1)) || die "--tty needs a value"
-        TTY="$2"
-        shift
-        ;;
       -h | --help)
         usage
         exit 0
@@ -466,10 +441,6 @@ parse_args() {
     esac
     shift
   done
-  if [[ -n "${TTY}" ]]; then
-    [[ "${SESSION}" == labwc ]] || die "--tty is for the labwc session (--labwc)"
-    [[ "${TTY}" =~ ^([1-9]|1[0-2])$ ]] || die "--tty must be 1-12, not ${TTY}"
-  fi
 }
 
 main() {
@@ -486,11 +457,7 @@ main() {
   # Check every requirement of the session before installing anything.
   case "${SESSION}:${FAMILY}" in
     :* | openbox:debian | openbox:ubuntu | labwc:debian | labwc:ubuntu) ;;
-    openbox:*) die "the Openbox session is only packaged for Debian and Ubuntu" ;;
-    labwc:*)
-      ((EUID != 0)) || die "run the installer as the user who plays (it uses sudo), not as root"
-      command -v git >/dev/null 2>&1 || die "git is required to set up the labwc session"
-      ;;
+    openbox:* | labwc:*) die "the ${SESSION} session is only packaged for Debian and Ubuntu" ;;
   esac
 
   TMP_DIR="$(mktemp -d)"
