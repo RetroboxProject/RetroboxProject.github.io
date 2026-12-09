@@ -29,7 +29,7 @@ readonly SETTINGS="retrobox-system-settings"
 readonly -a COMPONENTS=(
   retrobox-core
   retrobox-mangohud
-  retrobox-emulationstation
+  retrostation
   retrobox-overlay
 )
 
@@ -37,7 +37,7 @@ readonly -a COMPONENTS=(
 readonly EXCLUDE_RE='dbgsym|debuginfo|debugsource|\.src\.rpm$'
 # Any distro marker in an asset name. Assets carrying one are only used when
 # it matches the running system; assets without any are considered generic.
-readonly ANY_TAG_RE='(debian|ubuntu|fedora)[-_.]?[0-9]|[._-]fc[0-9]+|[._-]el[0-9]+|trixie|bookworm|bullseye|forky|focal|jammy|noble|resolute|oracular|plucky|questing'
+readonly ANY_TAG_RE='(debian|ubuntu|fedora)[-_.]?[0-9]|[._-]fc[0-9]+|[._-]el[0-9]+|deb[0-9]+[_.]|trixie|bookworm|bullseye|forky|focal|jammy|noble|resolute|oracular|plucky|questing'
 # Names of the release assets holding SHA-256 checksums (lower case).
 readonly CHECKSUM_RE='^sha256sums?(\.txt)?$'
 # Ubuntu releases the installer knows: "version codename".
@@ -193,7 +193,13 @@ distro_tag_regex() {
     debian)
       [[ "${ID:-}" != debian ]] || version="${VERSION_ID:-}"
       codename="${DEBIAN_CODENAME:-${VERSION_CODENAME:-}}"
-      [[ -z "${version}" ]] || parts+=("debian[-_.]?${version}")
+      # Builds are tagged "debian13" or "deb13". Testing and sid have no
+      # version number: any Debian build will do there (apt takes the newest).
+      if [[ -n "${version}" ]]; then
+        parts+=("debian[-_.]?${version}" "deb${version}[_.]")
+      else
+        parts+=('deb[0-9]+[_.]')
+      fi
       ;;
     fedora)
       version="${VERSION_ID:-}"
