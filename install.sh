@@ -7,20 +7,16 @@
 #   curl -fsSL https://retroboxproject.github.io/install.sh | bash -s -- [OPTIONS]
 #
 # Debian, Ubuntu and Fedora families get Retrobox's repository of apt or dnf,
-# and so its updates with the ones of the system. Any other system
-# (Arch, immutable distros, Bazzite...) builds from source by running the
-# install.sh of retrobox-core.
+# and so its updates with the ones of the system. Any other system (Arch,
+# immutable distros, Bazzite...) gets the tarballs, which need nothing of its
+# package manager: run this again to update them.
 #
 # --labwc or --openbox also turn the machine into a Retrobox console with
 # retrobox-console-settings (https://github.com/RetroboxProject/retrobox-console-settings)
 # and retrobox-greeter (its login and lock screen, with LightDM): Debian and Ubuntu only.
-#
-# Environment variables:
-#   RETROBOX_REF   Optional branch or tag of retrobox-core for source installs.
 
 set -euo pipefail
 
-readonly ORG="RetroboxProject"
 readonly REPOSITORY="https://retroboxproject.github.io/apt"
 # retrobox-core recommends the rest of the components
 readonly -a PACKAGES=(retrobox-core retrostation retrobox-overlay)
@@ -32,7 +28,7 @@ readonly -a UBUNTU_RELEASES=(
 )
 
 PRERELEASE=0
-FORCE_SOURCE=0
+TARBALLS=0
 SESSION=""
 FAMILY=""
 ARCH=""
@@ -59,7 +55,7 @@ Options:
   --prerelease  Install the newest release of each component, pre-releases
                 included (default: the latest stable release). The updates
                 bring the pre-releases too.
-  --source      Build from source instead of installing packages.
+  --tarballs    Install the tarballs even where there are packages.
   --labwc       Also install the console session for LightDM (labwc,
                 Wayland), with retrobox-greeter as the login and the lock
                 screen, no autologin (Debian and Ubuntu only).
@@ -140,7 +136,7 @@ resolve_ubuntu_target() {
     base="$(ubuntu_release "${UBUNTU_CODENAME:-none}" 1)"
   fi
   [[ "${base}" =~ ^[0-9]+\.[0-9]+$ ]] ||
-    die "cannot tell which Ubuntu release this is; try --source"
+    die "cannot tell which Ubuntu release this is; try --tarballs"
   year=$((10#${base%%.*}))
   month=$((10#${base#*.}))
   # LTS releases come out in April of even years.
@@ -170,7 +166,7 @@ add_apt_repository() {
   local key=/etc/apt/keyrings/retrobox.asc
   curl -fsSL --proto '=https' --tlsv1.2 -o "${TMP_DIR}/retrobox.asc" "${REPOSITORY}/$1/retrobox.asc"
   curl -fsSL --proto '=https' --tlsv1.2 -o /dev/null "${REPOSITORY}/$1/dists/$2/InRelease" ||
-    die "there are no packages for ${PRETTY_NAME:-this system} (${2:-unknown}); try --source"
+    die "there are no packages for ${PRETTY_NAME:-this system} (${2:-unknown}); try --tarballs"
   "${SUDO[@]}" install -D -m 644 "${TMP_DIR}/retrobox.asc" "${key}"
   printf 'Types: deb\nURIs: %s\nSuites: %s\nArchitectures: %s\nComponents: main\nSigned-By: %s\n' \
     "${REPOSITORY}/$1" "$2" "$(dpkg --print-architecture)" "${key}" |
@@ -235,24 +231,25 @@ install_from_dnf() {
   "${SUDO[@]}" dnf install -y "${PACKAGES[@]}"
 }
 
-install_from_source() {
-  command -v git >/dev/null 2>&1 || die "git is required for a source install"
-  setup_privileges
-  ((PRERELEASE == 0)) || warn "--prerelease does not apply to source installs; building ${RETROBOX_REF:-the default branch}"
-  local -a clone=(git clone --depth 1)
-  [[ -z "${RETROBOX_REF:-}" ]] || clone+=(--branch "${RETROBOX_REF}")
-  log "Cloning ${ORG}/retrobox-core"
-  "${clone[@]}" "https://github.com/${ORG}/retrobox-core.git" "${TMP_DIR}/retrobox-core"
-  [[ -f "${TMP_DIR}/retrobox-core/install.sh" ]] || die "install.sh not found in retrobox-core"
-  log "Running install.sh from retrobox-core"
-  (cd "${TMP_DIR}/retrobox-core" && "${SUDO[@]}" bash ./install.sh)
+# The installer of retrobox-core, with the tarballs of its components (it asks
+# for root itself).
+install_from_tarballs() {
+  local release=latest/download
+  local -a args=()
+  if ((PRERELEASE)); then
+    release=download/continuous
+    args=(--continuous)
+  fi
+  curl -fsSL --proto '=https' --tlsv1.2 -o "${TMP_DIR}/install.sh" \
+    "https://github.com/RetroboxProject/retrobox-core/releases/${release}/install.sh"
+  bash "${TMP_DIR}/install.sh" "${args[@]}"
 }
 
 parse_args() {
   while (($# > 0)); do
     case "$1" in
       --prerelease) PRERELEASE=1 ;;
-      --source) FORCE_SOURCE=1 ;;
+      --tarballs) TARBALLS=1 ;;
       --labwc | --openbox)
         [[ -z "${SESSION}" || "${SESSION}" == "${1#--}" ]] ||
           die "--labwc and --openbox cannot be used together"
@@ -275,9 +272,10 @@ main() {
   load_os_release
   FAMILY="$(detect_family)"
   ARCH="$(detect_arch)"
-  if ((FORCE_SOURCE)) || [[ "${FAMILY}" == other || -z "${ARCH}" ]]; then
-    FAMILY=source
+  if ((TARBALLS)) || [[ "${FAMILY}" == other ]]; then
+    FAMILY=tarballs
   fi
+  [[ -n "${ARCH}" ]] || die "there are no builds for $(uname -m)"
 
   # Check every requirement of the session before installing anything.
   case "${SESSION}:${FAMILY}" in
@@ -293,11 +291,7 @@ main() {
       ;;
     debian) install_from_apt ;;
     fedora) install_from_dnf ;;
-    source)
-      ((FORCE_SOURCE)) ||
-        log "No packages for this system (${ID:-unknown}, $(uname -m)); building from source"
-      install_from_source
-      ;;
+    tarballs) install_from_tarballs ;;
   esac
   log "Retrobox installed. Start it with: retrobox"
 }

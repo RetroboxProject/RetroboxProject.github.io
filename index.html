@@ -50,7 +50,7 @@
             <button class="copy" type="button" data-copy="#hero-cmd">Copy</button>
             <pre><code id="hero-cmd">curl -fsSL https://retroboxproject.github.io/<wbr>install.sh | bash</code></pre>
           </div>
-          <p class="hero-note">Debian, Ubuntu, Fedora or build from source. <a href="#install">Install details</a></p>
+          <p class="hero-note">Debian, Ubuntu, Fedora, or any other distribution. <a href="#install">Install details</a></p>
 
           <div class="actions">
             <a class="btn btn-primary" href="https://github.com/RetroboxProject/retrobox-core">View on GitHub</a>
@@ -160,7 +160,7 @@
       <ul class="links">
         <li>Debian 13, Ubuntu and Fedora (and derivatives): adds Retrobox's <a href="https://github.com/RetroboxProject/apt">repository</a>, so it is updated with the rest of the system. Fedora needs RPM Fusion (free) too, which is enabled if it is not.</li>
         <li>Ubuntu releases that are not LTS use the packages of the previous LTS.</li>
-        <li>Any other system (Arch, immutable distros, Bazzite...): builds from source. Add <code>--source</code> to force this on any system.</li>
+        <li>Any other system (Arch, immutable distros, Bazzite...): gets everything in one folder, with nothing from the package manager. Run it again to update. Add <code>--tarballs</code> to do this on any system.</li>
       </ul>
       <p class="intro">Options go after <code>bash -s --</code>, for example <code>curl -fsSL https://retroboxproject.github.io/install.sh | bash -s -- --labwc</code>:</p>
       <ul class="links">
