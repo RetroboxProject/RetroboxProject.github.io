@@ -6,40 +6,25 @@
 #   curl -fsSL https://retroboxproject.github.io/install.sh | bash
 #   curl -fsSL https://retroboxproject.github.io/install.sh | bash -s -- [OPTIONS]
 #
-# Debian, Ubuntu and Fedora families install the release packages of every
-# Retrobox component; apt/dnf pull in all the dependencies. Any other system
+# Debian, Ubuntu and Fedora families get Retrobox's repository of apt or dnf,
+# and so its updates with the ones of the system. Any other system
 # (Arch, immutable distros, Bazzite...) builds from source by running the
 # install.sh of retrobox-core.
 #
 # --labwc or --openbox also turn the machine into a Retrobox console with
-# retrobox-system-settings (https://github.com/RetroboxProject/retrobox-system-settings)
+# retrobox-console-settings (https://github.com/RetroboxProject/retrobox-console-settings)
 # and retrobox-greeter (its login and lock screen, with LightDM): Debian and Ubuntu only.
 #
 # Environment variables:
-#   GITHUB_TOKEN   Optional token to avoid GitHub API rate limits.
 #   RETROBOX_REF   Optional branch or tag of retrobox-core for source installs.
 
 set -euo pipefail
 
 readonly ORG="RetroboxProject"
-readonly GITHUB_API="https://api.github.com"
-readonly SETTINGS="retrobox-system-settings"
+readonly REPOSITORY="https://retroboxproject.github.io/apt"
+# retrobox-core recommends the rest of the components
+readonly -a PACKAGES=(retrobox-core retrostation retrobox-overlay)
 
-# Components, in install order; each one is published by ${ORG}/<component>.
-readonly -a COMPONENTS=(
-  retrobox-core
-  retrobox-mangohud
-  retrostation
-  retrobox-overlay
-)
-
-# Release assets that must never be installed.
-readonly EXCLUDE_RE='dbgsym|debuginfo|debugsource|\.src\.rpm$'
-# Any distro marker in an asset name. Assets carrying one are only used when
-# it matches the running system; assets without any are considered generic.
-readonly ANY_TAG_RE='(debian|ubuntu|fedora)[-_.]?[0-9]|[._-]fc[0-9]+|[._-]el[0-9]+|deb[0-9]+[_.]|trixie|bookworm|bullseye|forky|focal|jammy|noble|resolute|oracular|plucky|questing'
-# Names of the release assets holding SHA-256 checksums (lower case).
-readonly CHECKSUM_RE='^sha256sums?(\.txt)?$'
 # Ubuntu releases the installer knows: "version codename".
 readonly -a UBUNTU_RELEASES=(
   "20.04 focal" "22.04 jammy" "24.04 noble" "24.10 oracular"
@@ -54,9 +39,6 @@ ARCH=""
 UBUNTU_TARGET=""
 TMP_DIR=""
 SUDO=()
-DOWNLOAD_URLS=()
-# Checksum file URL of each entry in DOWNLOAD_URLS (empty when none exists).
-CHECKSUM_URLS=()
 
 log() { printf '==> %s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
@@ -75,7 +57,8 @@ Retrobox installer
 
 Options:
   --prerelease  Install the newest release of each component, pre-releases
-                included (default: the latest stable release).
+                included (default: the latest stable release). The updates
+                bring the pre-releases too.
   --source      Build from source instead of installing packages.
   --labwc       Also install the console session for LightDM (labwc,
                 Wayland), with retrobox-greeter as the login and the lock
@@ -136,15 +119,6 @@ detect_arch() {
   esac
 }
 
-cpu_supports_x86_64_v3() {
-  local flags flag
-  flags="$(grep -m1 '^flags' /proc/cpuinfo 2>/dev/null)" || return 1
-  flags="${flags//$'\t'/ }"
-  for flag in avx avx2 bmi1 bmi2 f16c fma abm movbe xsave; do
-    [[ " ${flags} " == *" ${flag} "* ]] || return 1
-  done
-}
-
 # Print the field (1: version, 2: codename) of the Ubuntu release whose
 # version or codename is $1.
 ubuntu_release() {
@@ -181,197 +155,44 @@ resolve_ubuntu_target() {
   fi
 }
 
-# Print a regular expression matching the asset names built for this system.
-distro_tag_regex() {
-  local -a parts=()
-  local version="" codename=""
-  case "${FAMILY}" in
-    ubuntu)
-      parts+=("ubuntu[-_.]?${UBUNTU_TARGET//./\\.}" "ubuntu[-_.]?${UBUNTU_TARGET//./}")
-      codename="$(ubuntu_release "${UBUNTU_TARGET}" 2)"
-      ;;
-    debian)
-      [[ "${ID:-}" != debian ]] || version="${VERSION_ID:-}"
-      codename="${DEBIAN_CODENAME:-${VERSION_CODENAME:-}}"
-      # Builds are tagged "debian13" or "deb13". Testing and sid have no
-      # version number: any Debian build will do there (apt takes the newest).
-      if [[ -n "${version}" ]]; then
-        parts+=("debian[-_.]?${version}" "deb${version}[_.]")
-      else
-        parts+=('deb[0-9]+[_.]')
-      fi
-      ;;
-    fedora)
-      version="${VERSION_ID:-}"
-      [[ ! "${version}" =~ ^[0-9]+$ ]] || parts+=("fc${version}" "fedora[-_.]?${version}")
-      ;;
-  esac
-  [[ -z "${codename}" ]] || parts+=("${codename}")
-  # With no marker for this system, a regex that never matches.
-  ((${#parts[@]} > 0)) || parts=('a^')
-  local IFS='|'
-  printf '(%s)' "${parts[*]}"
-}
-
-# Print the asset-name regexes for a package type, best match first.
-arch_regexes() {
-  local v3=0
-  cpu_supports_x86_64_v3 && v3=1
-  case "$1:${ARCH}" in
-    deb:x86_64)
-      ((v3)) && echo '[_.-](amd64[_-]?v3|x86[_-]64[_-]v3)\.deb$'
-      echo '[_.-]amd64\.deb$'
-      ;;
-    deb:aarch64) echo '[_.-]arm64\.deb$' ;;
-    rpm:x86_64)
-      ((v3)) && echo '\.x86[_-]64[_-]?v3\.rpm$'
-      echo '\.x86_64\.rpm$'
-      ;;
-    rpm:aarch64) echo '\.aarch64\.rpm$' ;;
-  esac
-  # Architecture-independent packages, used when no CPU-specific one exists.
-  case "$1" in
-    deb) echo '[_.-]all\.deb$' ;;
-    rpm) echo '\.noarch\.rpm$' ;;
-  esac
-}
-
-api_get() {
-  local -a headers=(-H "Accept: application/vnd.github+json")
-  [[ -z "${GITHUB_TOKEN:-}" ]] || headers+=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
-  curl -fsSL --proto '=https' --tlsv1.2 "${headers[@]}" "$1"
-}
-
-# Print the JSON of the release to install: the latest stable one, or with
-# --prerelease the newest of any kind (the list is sorted newest first). A
-# repository with no stable release yet falls back to its newest one.
-fetch_release() {
-  local url="${GITHUB_API}/repos/${ORG}/$1/releases"
-  if ((PRERELEASE == 0)); then
-    api_get "${url}/latest" 2>/dev/null && return
+# Print the suite of Retrobox's apt repository for this system.
+apt_suite() {
+  if [[ "${FAMILY}" == ubuntu ]]; then
+    ubuntu_release "${UBUNTU_TARGET}" 2
+  else
+    echo "${DEBIAN_CODENAME:-${VERSION_CODENAME:-}}"
   fi
-  api_get "${url}?per_page=1"
 }
 
-# Read asset URLs on stdin and print those to install.
-# Args: package type (deb|rpm), distro tag regex, package name regex.
-select_assets() {
-  local ext="$1" tag_re="$2" name_re="$3"
-  local url name arch_re
-  local -a all=() tagged=() generic=()
-  mapfile -t all
-  while IFS= read -r arch_re; do
-    tagged=()
-    generic=()
-    for url in "${all[@]}"; do
-      name="${url##*/}"
-      name="${name,,}"
-      [[ "${name}" =~ ${arch_re} && "${name}" =~ ${name_re} &&
-        ! "${name}" =~ ${EXCLUDE_RE} ]] || continue
-      if [[ "${name}" =~ ${tag_re} ]]; then
-        tagged+=("${url}")
-      elif [[ ! "${name}" =~ ${ANY_TAG_RE} ]]; then
-        generic+=("${url}")
-      fi
-    done
-    if ((${#tagged[@]} > 0)); then
-      printf '%s\n' "${tagged[@]}"
-      return
-    elif ((${#generic[@]} > 0)); then
-      printf '%s\n' "${generic[@]}"
-      return
-    fi
-  done < <(arch_regexes "${ext}")
+# Add one of Retrobox's apt repositories.
+# Args: repository (releases|prereleases), suite, name of its .sources file.
+add_apt_repository() {
+  local key=/etc/apt/keyrings/retrobox.asc
+  curl -fsSL --proto '=https' --tlsv1.2 -o "${TMP_DIR}/retrobox.asc" "${REPOSITORY}/$1/retrobox.asc"
+  curl -fsSL --proto '=https' --tlsv1.2 -o /dev/null "${REPOSITORY}/$1/dists/$2/InRelease" ||
+    die "there are no packages for ${PRETTY_NAME:-this system} (${2:-unknown}); try --source"
+  "${SUDO[@]}" install -D -m 644 "${TMP_DIR}/retrobox.asc" "${key}"
+  printf 'Types: deb\nURIs: %s\nSuites: %s\nArchitectures: %s\nComponents: main\nSigned-By: %s\n' \
+    "${REPOSITORY}/$1" "$2" "$(dpkg --print-architecture)" "${key}" |
+    "${SUDO[@]}" tee "/etc/apt/sources.list.d/$3" >/dev/null
+  log "Added ${REPOSITORY}/$1 ($2)"
 }
 
-# Queue the packages of a component's release for download.
-# Args: package type, distro tag regex, component, package name regex.
-collect_component() {
-  local ext="$1" tag_re="$2" component="$3" name_re="${4:-.}"
-  local json tag kind="" url name sums_url=""
-  local -a urls=() chosen=()
-  json="$(fetch_release "${component}")" ||
-    die "cannot fetch the releases of ${ORG}/${component} (rate limited? set GITHUB_TOKEN)"
-  tag="$(sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' <<<"${json}" | head -n1)"
-  [[ -n "${tag}" ]] || die "${ORG}/${component} has no releases"
-  grep -q '"prerelease": *true' <<<"${json}" && kind=" (pre-release)"
-  mapfile -t urls < <(sed -n 's/.*"browser_download_url": *"\([^"]*\)".*/\1/p' <<<"${json}")
-  for url in "${urls[@]}"; do
-    name="${url##*/}"
-    if [[ "${name,,}" =~ ${CHECKSUM_RE} ]]; then
-      sums_url="${url}"
-      break
-    fi
-  done
-  mapfile -t chosen < <(printf '%s\n' "${urls[@]}" | select_assets "${ext}" "${tag_re}" "${name_re}")
-  if ((${#chosen[@]} == 0)); then
-    warn "assets found in ${ORG}/${component} ${tag}:"
-    printf '  %s\n' "${urls[@]##*/}" >&2
-    warn "looking for: .${ext}, CPU ${ARCH}, distro match ${tag_re}, name ${name_re}"
-    die "no matching .${ext} package in the ${component} release"
-  fi
-  log "Found ${component} ${tag}${kind}"
-  for url in "${chosen[@]}"; do
-    DOWNLOAD_URLS+=("${url}")
-    CHECKSUM_URLS+=("${sums_url}")
-  done
-}
-
-# Check a downloaded file against a checksum file ("<sha256>  <name>" lines).
-verify_checksum() {
-  local file="$1" sums="$2" name expected actual
-  name="${file##*/}"
-  expected="$(awk -v f="${name}" '
-    { gsub(/\r/, ""); n = $2; sub(/^\*/, "", n); sub(/^.*\//, "", n) }
-    n == f { print tolower($1); exit }
-  ' "${sums}")"
-  [[ -n "${expected}" ]] || die "${name} is not listed in the release checksum file"
-  actual="$(sha256sum "${file}")"
-  actual="${actual%% *}"
-  [[ "${actual}" == "${expected}" ]] ||
-    die "checksum mismatch for ${name} (expected ${expected}, got ${actual})"
-  log "Verified ${name}"
-}
-
-download_packages() {
-  local i url name sums_url
-  local -A sums_files=()
-  # Let the unprivileged apt sandbox user read the files.
-  chmod 755 "${TMP_DIR}"
-  for i in "${!DOWNLOAD_URLS[@]}"; do
-    url="${DOWNLOAD_URLS[i]}"
-    name="${url##*/}"
-    sums_url="${CHECKSUM_URLS[i]}"
-    log "Downloading ${name}"
-    curl -fsSL --proto '=https' --tlsv1.2 -o "${TMP_DIR}/${name}" "${url}"
-    if [[ -z "${sums_url}" ]]; then
-      warn "no checksum file in the release of ${name}; skipping verification"
-      continue
-    fi
-    if [[ -z "${sums_files[${sums_url}]:-}" ]]; then
-      sums_files[${sums_url}]="${TMP_DIR}/sums.${i}"
-      curl -fsSL --proto '=https' --tlsv1.2 -o "${sums_files[${sums_url}]}" "${sums_url}"
-    fi
-    verify_checksum "${TMP_DIR}/${name}" "${sums_files[${sums_url}]}"
-  done
-  chmod 644 "${TMP_DIR}"/*
-}
-
-install_packages() {
-  local ext="$1"
-  local -a files=("${TMP_DIR}"/*."${ext}")
-  case "${ext}" in
-    deb)
-      log "Updating package lists"
-      "${SUDO[@]}" apt-get update
-      log "Installing packages and their dependencies"
-      "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y "${files[@]}"
-      ;;
-    rpm)
-      log "Installing packages and their dependencies"
-      "${SUDO[@]}" dnf install -y "${files[@]}"
-      ;;
-  esac
+install_from_apt() {
+  local suite
+  local -a packages=("${PACKAGES[@]}")
+  # The session brings retrobox-console-settings and retrobox-greeter: the login
+  # and lock screen of LightDM, and so LightDM itself.
+  [[ -z "${SESSION}" ]] || packages+=("retrobox-session-${SESSION}")
+  setup_privileges
+  suite="$(apt_suite)"
+  add_apt_repository releases "${suite}" retrobox.sources
+  ((PRERELEASE == 0)) || add_apt_repository prereleases "${suite}" retrobox-prereleases.sources
+  log "Updating package lists"
+  "${SUDO[@]}" apt-get update
+  log "Installing packages and their dependencies"
+  "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y "${packages[@]}"
+  [[ "${SESSION}" != openbox ]] || write_openbox_polkit_rule
 }
 
 # The Openbox session leaves the polkit rule to the machine: write it for the
@@ -392,28 +213,26 @@ write_openbox_polkit_rule() {
   log "LightDM now shows retrobox-greeter (the same button three times to log in; no autologin) and starts retrobox-openbox; it is also the lock screen (suspend, Win+L). Reboot to apply it."
 }
 
-install_from_packages() {
-  local ext="$1" manager="$2" tag_re component
-  command -v "${manager}" >/dev/null 2>&1 || die "${manager} not found"
-  command -v sha256sum >/dev/null 2>&1 || die "sha256sum not found"
+# Add one of Retrobox's dnf repositories.
+# Args: name of its .repo file.
+add_dnf_repository() {
+  curl -fsSL --proto '=https' --tlsv1.2 -o "${TMP_DIR}/$1" "${REPOSITORY}/$1"
+  "${SUDO[@]}" install -m 644 "${TMP_DIR}/$1" "/etc/yum.repos.d/$1"
+  log "Added ${REPOSITORY}/$1"
+}
+
+install_from_dnf() {
   setup_privileges
-  tag_re="$(distro_tag_regex)"
-  for component in "${COMPONENTS[@]}"; do
-    collect_component "${ext}" "${tag_re}" "${component}"
-  done
-  # retrobox-system-settings ships .deb packages only.
-  if [[ -n "${SESSION}" && "${ext}" == deb ]]; then
-    collect_component deb "${tag_re}" "${SETTINGS}" \
-      "^(${SETTINGS}|retrobox-session-${SESSION})_"
-    # the sessions depend on it (it is not in the distribution): the login and lock
-    # screen of LightDM, and so LightDM itself, which apt pulls in
-    collect_component deb "${tag_re}" retrobox-greeter "^retrobox-greeter_"
+  # libvlc, for retrostation, is in RPM Fusion
+  if ! rpm --query --quiet rpmfusion-free-release; then
+    log "Enabling RPM Fusion (free)"
+    "${SUDO[@]}" dnf install -y \
+      "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm --eval '%fedora').noarch.rpm"
   fi
-  download_packages
-  install_packages "${ext}"
-  case "${SESSION}:${ext}" in
-    openbox:deb) write_openbox_polkit_rule ;;
-  esac
+  add_dnf_repository retrobox.repo
+  ((PRERELEASE == 0)) || add_dnf_repository retrobox-prereleases.repo
+  log "Installing packages and their dependencies"
+  "${SUDO[@]}" dnf install -y "${PACKAGES[@]}"
 }
 
 install_from_source() {
@@ -470,10 +289,10 @@ main() {
   case "${FAMILY}" in
     ubuntu)
       resolve_ubuntu_target
-      install_from_packages deb apt-get
+      install_from_apt
       ;;
-    debian) install_from_packages deb apt-get ;;
-    fedora) install_from_packages rpm dnf ;;
+    debian) install_from_apt ;;
+    fedora) install_from_dnf ;;
     source)
       ((FORCE_SOURCE)) ||
         log "No packages for this system (${ID:-unknown}, $(uname -m)); building from source"

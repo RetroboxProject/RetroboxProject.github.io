@@ -158,7 +158,7 @@
         <pre><code id="install-cmd">curl -fsSL https://retroboxproject.github.io/install.sh | bash</code></pre>
       </div>
       <ul class="links">
-        <li>Debian, Ubuntu and Fedora (and derivatives): installs .deb or .rpm packages with all their dependencies.</li>
+        <li>Debian 13, Ubuntu and Fedora (and derivatives): adds Retrobox's <a href="https://github.com/RetroboxProject/apt">repository</a>, so it is updated with the rest of the system. Fedora needs RPM Fusion (free) too, which is enabled if it is not.</li>
         <li>Ubuntu releases that are not LTS use the packages of the previous LTS.</li>
         <li>Any other system (Arch, immutable distros, Bazzite...): builds from source. Add <code>--source</code> to force this on any system.</li>
       </ul>
@@ -167,7 +167,7 @@
         <li><code>--prerelease</code>: install the newest pre-releases instead of the latest stable releases.</li>
         <li><code>--labwc</code> or <code>--openbox</code> (Debian and Ubuntu): turn the machine into a Retrobox console with a Retrobox session for LightDM. It installs <a href="https://github.com/RetroboxProject/retrobox-greeter">retrobox-greeter</a> too: a Switch-style login with no autologin, which is also the lock screen on suspend and Win+L.</li>
       </ul>
-      <p class="note">The sessions come from <a href="https://github.com/RetroboxProject/retrobox-system-settings">retrobox-system-settings</a>.</p>
+      <p class="note">The sessions come from <a href="https://github.com/RetroboxProject/retrobox-console-settings">retrobox-console-settings</a>.</p>
       <p class="note">Read the <a href="install.sh">installer script</a> before running it if you prefer. The uninstall steps are in the README.</p>
     </section>
 
